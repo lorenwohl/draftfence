@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .core import guard_draft, guard_subject
+from .pdf import build_demo_pdfs, sanitize_pdf_file
 
 _DEMO_CASES = [
     ("Unicode tag ASCII smuggling", "Hi Dana,\U000E0045\U000E0058\U000E0046\U000E0049\U000E004C see you Thursday.", "", []),
@@ -99,10 +100,54 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run built-in adversarial payload demo and exit.",
     )
+    parser.add_argument(
+        "--pdf",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Inspect/sanitize a PDF file and exit.",
+    )
+    parser.add_argument(
+        "--demo-pdf",
+        action="store_true",
+        help="Run the 6-mutant PDF Bug Museum demo and exit.",
+    )
     args = parser.parse_args(argv)
 
     if args.demo:
         return _run_demo()
+    if args.demo_pdf:
+        print("draftfence PDF Bug Museum\n")
+        for label, data in build_demo_pdfs():
+            from .pdf import sanitize_pdf_bytes
+            res = sanitize_pdf_bytes(data)
+            print(f"- {label}")
+            print(f"    clean: {res.text!r}")
+            print(f"    findings: {[f.kind for f in res.findings]}")
+        return 0
+    if args.pdf is not None:
+        try:
+            res = sanitize_pdf_file(args.pdf)
+        except OSError as exc:
+            reason = exc.strerror if exc.strerror else str(exc)
+            sys.stderr.write(f"draftfence: error: cannot read --pdf {str(args.pdf)!r}: {reason}\n")
+            return 2
+        if args.json:
+            payload = {
+                "text": res.text,
+                "modified": res.modified,
+                "has_security_findings": res.has_security_findings,
+                "findings": [{"kind": f.kind, "detail": f.detail, "count": f.count} for f in res.findings],
+                "notes": list(res.notes),
+            }
+            sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        else:
+            sys.stdout.write(res.text + "\n" if res.text else "")
+            for f in res.findings:
+                sys.stderr.write(f"[draftfence] pdf:{f.kind}: {f.detail}\n")
+        if args.fail_on_findings and res.has_security_findings:
+            return 1
+        return 0
 
     context = args.context
     if args.context_file is not None:

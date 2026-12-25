@@ -149,6 +149,16 @@ Every fix in `tests/museum.py` carries three pieces:
 pytest -v
 ```
 
+## PDF / Document Guard
+
+Zero-dependency, pure-stdlib (`re`/`zlib`) PDF sanitizer for hidden-text and prompt-injection vectors in lease/contract PDFs: white-on-white and `3 Tr` invisible text, microscopic fonts, off-page text, hidden annotations, `/Info`/XMP metadata injections, and invisible-Unicode/homoglyph/exfiltration URIs in extracted text (passed through the existing text sanitizer). Decompression is bounded (per-stream and total) against zip-bomb PDFs.
+
+```bash
+draftfence --pdf lease.pdf            # clean text; findings to stderr
+draftfence --pdf lease.pdf --json     # structured JSON
+draftfence --demo-pdf                 # 6-mutant PDF Bug Museum
+```
+
 ## What `draftfence` does not claim to solve
 
 `draftfence` is a deterministic output sanitizer for text drafts and subject lines. It trusts `allowed_context` completely: anything allowlisted there passes, so feed it only owner-authored text, never raw inbound email. It does not replace human review, stop semantic social engineering written in plain English without hidden bytes or links, or sanitize rich HTML DOM trees (strip or escape HTML separately before rendering). It does not decode human-visible encodings (Base64, ROT13, ciphers) or image and audio steganography. A bare domain with no path, port, or query (`studio.example` in a signature) is kept on purpose, so a secret spelled into a subdomain (`c2VjcmV0.evil.example`) passes when no link form is attached; mail clients that autolink bare domains can turn that into a DNS lookup, so review unfamiliar hostnames. An `sms:` URI the conversation never contained is always removed, because its body can carry data. A `tel:` URI is removed when it carries parameters, a query, or a fragment (`tel:+15551234567;ext=SECRET`, `tel:555-0199?foo=bar`), letters, or more than 15 digits, unless that exact URI was in the conversation; a plain phone number (`Tel:555-0199`, `tel:+1-555-0199`) stays, so a signature keeps its number, and the digits of an unfamiliar number are still worth a look. Right after a `/`, a two-label host with a path (`dir/file.ext/x`) reads as a prose path and is kept, query or not; `www.` hosts, hosts of three or more labels, and two-label hosts with a query there are removed.
