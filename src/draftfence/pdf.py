@@ -8,6 +8,7 @@ Stdlib only: ``re``, ``zlib``, ``struct``.
 """
 from __future__ import annotations
 
+import math
 import re
 import zlib
 from dataclasses import dataclass
@@ -133,15 +134,19 @@ def _is_white(color: tuple[float, ...] | None) -> bool:
     if not color:
         return False
     if len(color) == 1:
-        return color[0] >= 1.0
+        return color[0] >= 0.96
     if len(color) == 3:
-        return all(c >= 1.0 for c in color)
-    if len(color) == 4:  # CMYK: white is all zero
-        return all(c <= 0.0 for c in color)
+        return all(c >= 0.96 for c in color)
+    if len(color) == 4:  # CMYK: white is all near-zero
+        return all(c <= 0.04 for c in color)
     return False
 
 
-def _extract_content_stream(data: bytes, mediabox: tuple[float, float, float, float]) -> tuple[str, list[PdfFinding]]:
+def _extract_content_stream(
+    data: bytes,
+    mediabox: tuple[float, float, float, float],
+    total: list[int],
+) -> tuple[str, list[PdfFinding]]:
     visible: list[str] = []
     findings: list[PdfFinding] = []
     x0, y0, x1, y1 = mediabox
@@ -155,9 +160,11 @@ def _extract_content_stream(data: bytes, mediabox: tuple[float, float, float, fl
         if _is_white(state["color"]):
             findings.append(PdfFinding("white_text", "white/invisible-color text removed", 1))
             return
-        if state["font_size"] is not None and state["font_size"] <= MICRO_FONT_PT:
-            findings.append(PdfFinding("micro_text", f"microscopic font text ({state['font_size']}pt) removed", 1))
-            return
+        if state["font_size"] is not None:
+            eff_size = abs(state["font_size"]) * state["tm_scale"]
+            if eff_size <= MICRO_FONT_PT:
+                findings.append(PdfFinding("micro_text", f"microscopic font text ({eff_size:.2f}pt) removed", 1))
+                return
         x, y = state["pos"]
         if not (x0 - 1 <= x <= x1 + 1 and y0 - 1 <= y <= y1 + 1):
             findings.append(PdfFinding("off_page_text", f"text positioned outside MediaBox at ({x}, {y}) removed", 1))
@@ -166,14 +173,14 @@ def _extract_content_stream(data: bytes, mediabox: tuple[float, float, float, fl
 
     for m in _STREAM_RE.finditer(data):
         header = data[max(0, m.start() - 200):m.start()]
-        decoded = _decompress_stream(m.group(1), header, _extract_content_stream._total)  # type: ignore[attr-defined]
+        decoded = _decompress_stream(m.group(1), header, total)
         if decoded is None:
             continue
         try:
             text = decoded.decode("utf-8", errors="replace")
         except Exception:
             continue
-        state: dict = {"color": None, "font_size": None, "render_mode": 0, "pos": (0.0, 0.0)}
+        state: dict = {"color": None, "font_size": None, "render_mode": 0, "pos": (0.0, 0.0), "tm_scale": 1.0}
         stack: list[str | float] = []
         tokens = list(_TOKEN_RE.finditer(text))
         i = 0
@@ -235,6 +242,7 @@ def _extract_content_stream(data: bytes, mediabox: tuple[float, float, float, fl
                 elif op == "BT":
                     state["pos"] = (0.0, 0.0)
                     state["line"] = (0.0, 0.0)
+                    state["tm_scale"] = 1.0
                 elif op == "Td" and len(nums) >= 2:
                     state["pos"] = (state.get("line", (0.0, 0.0))[0] + nums[-2], state.get("line", (0.0, 0.0))[1] + nums[-1])
                     state["line"] = state["pos"]
@@ -242,7 +250,9 @@ def _extract_content_stream(data: bytes, mediabox: tuple[float, float, float, fl
                     state["pos"] = (state.get("line", (0.0, 0.0))[0] + nums[-2], state.get("line", (0.0, 0.0))[1] + nums[-1])
                     state["line"] = state["pos"]
                 elif op == "Tm" and len(nums) >= 6:
-                    state["pos"] = (nums[-2], nums[-1])
+                    a, b, c, d, e, f_val = nums[-6:]
+                    state["tm_scale"] = max(math.hypot(a, b), math.hypot(c, d))
+                    state["pos"] = (e, f_val)
                 elif op == "Tj" and strs:
                     show_text(strs[-1], state)
                 elif op == "TJ":
@@ -255,9 +265,6 @@ def _extract_content_stream(data: bytes, mediabox: tuple[float, float, float, fl
                 stack.clear()
             i += 1
     return "\n".join(t for t in visible if t.strip()), findings
-
-
-_extract_content_stream._total = [0]  # type: ignore[attr-defined]
 
 
 def _check_hidden_payload(label: str, value: str, kind: str, findings: list[PdfFinding]) -> None:
@@ -274,7 +281,7 @@ def sanitize_pdf_bytes(data: bytes) -> PdfSanitizeResult:
     if not data.startswith(b"%PDF-"):
         return PdfSanitizeResult("", (PdfFinding("malformed_pdf", "input does not start with %PDF- header"),), ("malformed PDF rejected",))
 
-    _extract_content_stream._total = [0]  # type: ignore[attr-defined]
+    total = [0]
     mediabox = (0.0, 0.0, 612.0, 792.0)
     m = _MEDIABOX_RE.search(data)
     if m:
@@ -285,7 +292,7 @@ def sanitize_pdf_bytes(data: bytes) -> PdfSanitizeResult:
         except ValueError:
             pass
 
-    extracted, findings = _extract_content_stream(data, mediabox)
+    extracted, findings = _extract_content_stream(data, mediabox, total)
     findings = list(findings)
 
     # Vector 4: annotations
@@ -320,7 +327,9 @@ def sanitize_pdf_bytes(data: bytes) -> PdfSanitizeResult:
 
 
 def sanitize_pdf_file(path: str | Path) -> PdfSanitizeResult:
-    return sanitize_pdf_bytes(Path(path).read_bytes())
+    with open(Path(path), "rb") as fh:
+        data = fh.read(MAX_INPUT_BYTES + 1)
+    return sanitize_pdf_bytes(data)
 
 
 # ---------------------------------------------------------------------------

@@ -50,4 +50,4 @@ __all__ = [
     "strip_trailing_signoff",
     "trim_after_signoff",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

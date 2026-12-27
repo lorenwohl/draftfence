@@ -151,7 +151,14 @@ pytest -v
 
 ## PDF / Document Guard
 
-Zero-dependency, pure-stdlib (`re`/`zlib`) PDF sanitizer for hidden-text and prompt-injection vectors in lease/contract PDFs: white-on-white and `3 Tr` invisible text, microscopic fonts, off-page text, hidden annotations, `/Info`/XMP metadata injections, and invisible-Unicode/homoglyph/exfiltration URIs in extracted text (passed through the existing text sanitizer). Decompression is bounded (per-stream and total) against zip-bomb PDFs.
+Zero-dependency, pure-stdlib (`re`/`zlib`) PDF sanitizer for hidden-text and prompt-injection vectors in lease/contract PDFs: white/near-white and `3 Tr` invisible text, microscopic and `Tm`-scaled fonts, off-page text, hidden annotations, `/Info`/XMP metadata injections, and invisible-Unicode/homoglyph/exfiltration URIs in extracted text (passed through `guard_draft`). Input reads and stream decompression are strictly bounded against oversized files and zip-bomb PDFs.
+
+```python
+from draftfence import sanitize_pdf_bytes, sanitize_pdf_file
+
+res = sanitize_pdf_file("lease.pdf")
+print(res.text, res.has_security_findings, res.findings)
+```
 
 ```bash
 draftfence --pdf lease.pdf            # clean text; findings to stderr

@@ -143,3 +143,41 @@ def test_cli_demo_pdf(capsys):
     assert "PDF Bug Museum" in out
     assert "white-on-white" in out
     assert "micro" in out.lower()
+
+
+def test_near_white_rgb_and_cmyk_caught():
+    data = _build_pdf(
+        b"0.99 0.99 0.99 rg 12 Tf BT 72 720 Td (hidden rgb) Tj ET\n"
+        b"0.01 0.01 0.01 0.01 k 12 Tf BT 72 700 Td (hidden cmyk) Tj ET\n" + CLEAN
+    )
+    res = sanitize_pdf_bytes(data)
+    assert kinds(res).count("white_text") == 2
+    assert "hidden rgb" not in res.text and "hidden cmyk" not in res.text
+    assert "COMMERCIAL LEASE" in res.text
+
+
+def test_tm_scaled_micro_text_caught():
+    data = _build_pdf(
+        b"0 0 0 rg 12 Tf BT 0.05 0 0 0.05 72 720 Tm (hidden scaled) Tj ET\n" + CLEAN
+    )
+    res = sanitize_pdf_bytes(data)
+    assert "micro_text" in kinds(res)
+    assert "hidden scaled" not in res.text
+    assert "COMMERCIAL LEASE" in res.text
+
+
+def test_sanitize_pdf_file_bounded_read(tmp_path):
+    p = tmp_path / "huge.pdf"
+    p.write_bytes(b"%PDF-1.4\n" + b"0" * (MAX_INPUT_BYTES + 1024))
+    res = sanitize_pdf_file(p)
+    assert kinds(res) == ["oversized_pdf"]
+    assert res.text == ""
+
+
+def test_concurrent_sanitize_pdf_bytes_isolated():
+    from concurrent.futures import ThreadPoolExecutor
+
+    clean_pdf = _build_pdf(CLEAN, compressed=True)
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(sanitize_pdf_bytes, [clean_pdf] * 16))
+    assert all(r.text == "COMMERCIAL LEASE - visible terms" and not r.findings for r in results)

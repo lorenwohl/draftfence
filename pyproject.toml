@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "draftfence"
-version = "0.1.0"
-description = "Deterministic, zero-dependency Python sanitizer for AI-generated email drafts: blocks invisible Unicode smuggling, homoglyph canary bypasses, unapproved exfiltration links/URIs, and header injection."
+version = "0.2.0"
+description = "Deterministic, zero-dependency Python sanitizer for AI-generated email drafts and PDFs: blocks invisible Unicode smuggling, hidden PDF prompt injection, homoglyph canary bypasses, unapproved exfiltration links/URIs, and header injection."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
