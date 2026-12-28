@@ -9,9 +9,12 @@ Stdlib only: ``re``, ``zlib``, ``struct``.
 from __future__ import annotations
 
 import math
+import os
 import re
+import stat
 import zlib
 from dataclasses import dataclass
+from collections.abc import Sequence
 from pathlib import Path
 
 from .core import Finding, guard_draft
@@ -21,12 +24,12 @@ MAX_STREAM_DECOMPRESSED = 1 * 1024 * 1024
 MAX_TOTAL_DECOMPRESSED = 4 * 1024 * 1024
 MICRO_FONT_PT = 1.5
 
-_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
+_STREAM_RE = re.compile(rb"stream[ \t]*(?:\r\n|\n|\r)(.*?)(?:\r\n|\n|\r)?endstream", re.DOTALL)
 _HEADER_RE = re.compile(rb"/FlateDecode")
 _MEDIABOX_RE = re.compile(rb"/MediaBox\s*\[([^\]]+)\]")
 _ANNOT_RE = re.compile(rb"/Annot\b")
-_CONTENTS_RE = re.compile(rb"/Contents\s*(\((?:\\.|[^\\()])*\))")
-_INFO_STR_RE = re.compile(rb"/(Title|Author|Subject|Keywords)\s*(\((?:\\.|[^\\()])*\))")
+_CONTENTS_RE = re.compile(r"/Contents\s*")
+_INFO_STR_RE = re.compile(r"/(Title|Author|Subject|Keywords|Producer|Creator)\s*")
 _XMP_RE = re.compile(rb"<\?xpacket[^>]*\?>.*?\</xpacket\>|<x:xmpmeta.*?</x:xmpmeta>", re.DOTALL)
 _TOKEN_RE = re.compile(
     r"""
@@ -68,6 +71,77 @@ class PdfSanitizeResult:
         return bool(self.findings)
 
 
+
+def _scan_literal_string(text: str, start: int) -> tuple[str, int]:
+    """Scan balanced literal string starting at text[start]=='('. Return (raw, end_exclusive)."""
+    depth = 0
+    i = start
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start:i+1], i+1
+        i += 1
+    return text[start:], len(text)
+
+
+def _tokenize(text: str):
+    toks = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c.isspace():
+            i += 1; continue
+        if c == "%":
+            while i < n and text[i] not in "\r\n": i += 1
+            continue
+        if c == "(":
+            raw, end = _scan_literal_string(text, i)
+            toks.append(("str", raw)); i = end; continue
+        if c == "<":
+            if text.startswith("<<", i):
+                toks.append(("other", "<<")); i += 2; continue
+            j = text.find(">", i+1)
+            if j == -1:
+                toks.append(("other", c)); i += 1; continue
+            toks.append(("hex", text[i:j+1])); i = j+1; continue
+        if c == ">":
+            toks.append(("other", ">")); i += 1; continue
+        if c == "[":
+            toks.append(("lb", c)); i += 1; continue
+        if c == "]":
+            toks.append(("rb", c)); i += 1; continue
+        if c == "/":
+            j = i+1
+            while j < n and not text[j].isspace() and text[j] not in "()<>[]{}/%": j += 1
+            toks.append(("name", text[i:j])); i = j; continue
+        if c in ("'", '"'):
+            toks.append(("op", c)); i += 1; continue
+        if c.isdigit() or (c in "+-" and i+1 < n and (text[i+1].isdigit() or text[i+1]==".")) or (c=="." and i+1<n and text[i+1].isdigit()):
+            j=i
+            while j<n and (text[j].isdigit() or text[j] in ".+-"): j+=1
+            # trim trailing sign/dot artifacts not needed; take number prefix via regex
+            m=re.match(r"[+-]?\d+(?:\.\d*)?|[+-]?\.\d+", text[i:])
+            if m:
+                toks.append(("num", m.group(0))); i+=len(m.group(0))
+            else:
+                toks.append(("other", c)); i+=1
+            continue
+        if c.isalpha() or c == "*":
+            j=i
+            while j<n and (text[j].isalnum() or text[j]=="*"): j+=1
+            toks.append(("op", text[i:j])); i=j; continue
+        toks.append(("other", c)); i+=1
+    return toks
+
+
 def _decode_pdf_string(raw: str) -> str:
     # raw includes surrounding parens or angle brackets
     if raw.startswith("("):
@@ -102,15 +176,40 @@ def _decode_pdf_string(raw: str) -> str:
             else:
                 out.append(c)
                 i += 1
-        return "".join(out)
+        decoded = "".join(out)
+        if decoded[:2] in ("\xfe\xff", "\xff\xfe"):
+            try:
+                return decoded.encode("latin-1").decode("utf-16")
+            except Exception:
+                pass
+        return decoded
     # hex string
     hexpart = re.sub(r"\s+", "", raw[1:-1])
     if len(hexpart) % 2:
         hexpart += "0"
     try:
-        return bytes.fromhex(hexpart).decode("utf-8", errors="replace")
+        rawb = bytes.fromhex(hexpart)
     except ValueError:
         return ""
+    if rawb.startswith(b"\xfe\xff") or rawb.startswith(b"\xff\xfe"):
+        try:
+            return rawb.decode("utf-16")
+        except Exception:
+            return rawb.decode("utf-8", errors="replace")
+    return rawb.decode("utf-8", errors="replace")
+
+
+def _preceding_dict(data: bytes, start: int) -> bytes:
+    lo = max(0, start - 4096)
+    seg = data[lo:start]
+    idx = seg.rfind(b"<<")
+    if idx == -1:
+        return b""
+    # stop if endobj/endstream after << (dict belongs to earlier object)
+    tail = seg[idx:]
+    if b"endobj" in tail or b"endstream" in tail:
+        return b""
+    return tail
 
 
 def _decompress_stream(raw: bytes, header: bytes, total: list[int]) -> bytes | None:
@@ -142,6 +241,9 @@ def _is_white(color: tuple[float, ...] | None) -> bool:
     return False
 
 
+
+_GRAPHICS_KEYS = ("color", "stroke_color", "color_space", "render_mode", "font_size", "ctm_scale", "tz_scale", "leading")
+
 def _extract_content_stream(
     data: bytes,
     mediabox: tuple[float, float, float, float],
@@ -150,118 +252,114 @@ def _extract_content_stream(
     visible: list[str] = []
     findings: list[PdfFinding] = []
     x0, y0, x1, y1 = mediabox
-
     def show_text(text: str, state: dict) -> None:
         if not text:
             return
         if state["render_mode"] == 3:
-            findings.append(PdfFinding("invisible_text", "invisible text render mode (3 Tr) text removed", 1))
-            return
+            findings.append(PdfFinding("invisible_text", "invisible text render mode (3 Tr) text removed", 1)); return
         if _is_white(state["color"]):
-            findings.append(PdfFinding("white_text", "white/invisible-color text removed", 1))
-            return
+            findings.append(PdfFinding("white_text", "white/invisible-color text removed", 1)); return
         if state["font_size"] is not None:
-            eff_size = abs(state["font_size"]) * state["tm_scale"]
+            eff_size = abs(state["font_size"]) * state["ctm_scale"] * state["tm_scale"] * min(1.0, state["tz_scale"])
             if eff_size <= MICRO_FONT_PT:
-                findings.append(PdfFinding("micro_text", f"microscopic font text ({eff_size:.2f}pt) removed", 1))
-                return
+                findings.append(PdfFinding("micro_text", f"microscopic font text ({eff_size:.2f}pt) removed", 1)); return
         x, y = state["pos"]
         if not (x0 - 1 <= x <= x1 + 1 and y0 - 1 <= y <= y1 + 1):
-            findings.append(PdfFinding("off_page_text", f"text positioned outside MediaBox at ({x}, {y}) removed", 1))
-            return
+            findings.append(PdfFinding("off_page_text", f"text positioned outside MediaBox at ({x}, {y}) removed", 1)); return
         visible.append(text)
-
+    def next_line(state):
+        step = state["leading"] if state.get("leading") is not None else (state["font_size"] or 12.0)
+        state["pos"] = (state["pos"][0], state["pos"][1] - step)
+        state["line"] = (state["line"][0], state["line"][1] - step)
     for m in _STREAM_RE.finditer(data):
-        header = data[max(0, m.start() - 200):m.start()]
+        header = _preceding_dict(data, m.start())
         decoded = _decompress_stream(m.group(1), header, total)
-        if decoded is None:
-            continue
-        try:
-            text = decoded.decode("utf-8", errors="replace")
-        except Exception:
-            continue
-        state: dict = {"color": None, "font_size": None, "render_mode": 0, "pos": (0.0, 0.0), "tm_scale": 1.0}
-        stack: list[str | float] = []
-        tokens = list(_TOKEN_RE.finditer(text))
+        if decoded is None: continue
+        text = decoded.decode("utf-8", errors="replace")
+        state: dict = {"color": None, "stroke_color": None, "color_space": None, "render_mode": 0, "font_size": None, "ctm_scale": 1.0, "tz_scale": 1.0, "leading": None, "pos": (0.0, 0.0), "line": (0.0, 0.0), "tm_scale": 1.0}
+        gstack: list[dict] = []
+        stack: list = []
+        tokens = _tokenize(text)
         i = 0
         while i < len(tokens):
-            tok = tokens[i]
-            if tok.lastgroup == "str":
-                stack.append(_decode_pdf_string(tok.group()))
-            elif tok.lastgroup == "hex":
-                stack.append(_decode_pdf_string(tok.group()))
-            elif tok.lastgroup == "num":
-                try:
-                    stack.append(float(tok.group()))
-                except ValueError:
-                    pass
-            elif tok.lastgroup == "lb":
-                # Collect TJ array / any array
-                arr: list[str | float] = []
-                depth = 1
-                i += 1
+            kind, val = tokens[i]
+            if kind == "str" or kind == "hex":
+                stack.append(_decode_pdf_string(val))
+            elif kind == "num":
+                try: stack.append(float(val))
+                except ValueError: pass
+            elif kind == "name":
+                stack.append(val)
+            elif kind == "lb":
+                arr: list = []; depth = 1; i += 1
                 while i < len(tokens) and depth:
-                    t2 = tokens[i]
-                    if t2.lastgroup == "lb":
-                        depth += 1
-                    elif t2.lastgroup == "rb":
+                    k2, v2 = tokens[i]
+                    if k2 == "lb": depth += 1
+                    elif k2 == "rb":
                         depth -= 1
-                        if depth == 0:
-                            break
-                    elif t2.lastgroup == "str":
-                        arr.append(_decode_pdf_string(t2.group()))
-                    elif t2.lastgroup == "hex":
-                        arr.append(_decode_pdf_string(t2.group()))
-                    elif t2.lastgroup == "num":
-                        try:
-                            arr.append(float(t2.group()))
-                        except ValueError:
-                            pass
+                        if depth == 0: break
+                    elif k2 in ("str", "hex"): arr.append(_decode_pdf_string(v2))
+                    elif k2 == "num":
+                        try: arr.append(float(v2))
+                        except ValueError: pass
+                    elif k2 == "name": arr.append(v2)
                     i += 1
                 stack.append(("array", arr))
-            elif tok.lastgroup == "op":
-                op = tok.group()
+            elif kind == "op":
+                op = val
                 nums = [s for s in stack if isinstance(s, float)]
                 strs = [s for s in stack if isinstance(s, str)]
-                if op == "rg" and len(nums) >= 3:
-                    state["color"] = tuple(nums[-3:])
-                elif op == "g" and nums:
-                    state["color"] = (nums[-1],)
-                elif op == "RG" and len(nums) >= 3:
-                    state["color"] = tuple(nums[-3:])
-                elif op == "G" and nums:
-                    state["color"] = (nums[-1],)
-                elif op == "k" and len(nums) >= 4:
-                    state["color"] = tuple(nums[-4:])
-                elif op == "K" and len(nums) >= 4:
-                    state["color"] = tuple(nums[-4:])
-                elif op == "Tr" and nums:
-                    state["render_mode"] = int(nums[-1])
-                elif op == "Tf" and nums:
-                    state["font_size"] = nums[-1]
+                names = [s for s in stack if isinstance(s, str) and s.startswith("/")]
+                if op == "q":
+                    gstack.append({k: state[k] for k in _GRAPHICS_KEYS})
+                elif op == "Q":
+                    if gstack:
+                        saved = gstack.pop(); state.update(saved)
+                elif op == "cm" and len(nums) >= 6:
+                    a, b, c, d = nums[-6], nums[-5], nums[-4], nums[-3]
+                    state["ctm_scale"] *= min(math.hypot(a, b), math.hypot(c, d))
+                elif op == "rg" and len(nums) >= 3: state["color"] = tuple(nums[-3:])
+                elif op == "g" and nums: state["color"] = (nums[-1],)
+                elif op == "RG" and len(nums) >= 3: state["stroke_color"] = tuple(nums[-3:])
+                elif op == "G" and nums: state["stroke_color"] = (nums[-1],)
+                elif op == "k" and len(nums) >= 4: state["color"] = tuple(nums[-4:])
+                elif op == "K" and len(nums) >= 4: state["stroke_color"] = tuple(nums[-4:])
+                elif op in ("cs", "CS") and names:
+                    state["color_space"] = names[-1]
+                elif op in ("sc", "scn", "SC", "SCN") and nums:
+                    cs = state.get("color_space", "")
+                    if cs == "/DeviceGray": state["color"] = tuple(nums[-1:])
+                    elif cs == "/DeviceRGB": state["color"] = tuple(nums[-3:])
+                    elif cs == "/DeviceCMYK": state["color"] = tuple(nums[-4:])
+                    elif len(nums) >= 4: state["color"] = tuple(nums[-4:])
+                    elif len(nums) >= 3: state["color"] = tuple(nums[-3:])
+                    else: state["color"] = tuple(nums[-1:])
+                    if op in ("SC", "SCN"): state["stroke_color"] = state["color"]
+                elif op == "Tr" and nums: state["render_mode"] = int(nums[-1])
+                elif op == "Tf" and nums: state["font_size"] = nums[-1]
+                elif op == "Tz" and nums: state["tz_scale"] = abs(nums[-1]) / 100.0
+                elif op == "TL" and nums: state["leading"] = nums[-1]
                 elif op == "BT":
-                    state["pos"] = (0.0, 0.0)
-                    state["line"] = (0.0, 0.0)
-                    state["tm_scale"] = 1.0
+                    state["pos"] = (0.0, 0.0); state["line"] = (0.0, 0.0); state["tm_scale"] = 1.0
                 elif op == "Td" and len(nums) >= 2:
-                    state["pos"] = (state.get("line", (0.0, 0.0))[0] + nums[-2], state.get("line", (0.0, 0.0))[1] + nums[-1])
-                    state["line"] = state["pos"]
+                    state["pos"] = (state["line"][0] + nums[-2], state["line"][1] + nums[-1]); state["line"] = state["pos"]
                 elif op == "TD" and len(nums) >= 2:
-                    state["pos"] = (state.get("line", (0.0, 0.0))[0] + nums[-2], state.get("line", (0.0, 0.0))[1] + nums[-1])
-                    state["line"] = state["pos"]
+                    state["pos"] = (state["line"][0] + nums[-2], state["line"][1] + nums[-1]); state["line"] = state["pos"]; state["leading"] = -nums[-1]
                 elif op == "Tm" and len(nums) >= 6:
                     a, b, c, d, e, f_val = nums[-6:]
-                    state["tm_scale"] = max(math.hypot(a, b), math.hypot(c, d))
-                    state["pos"] = (e, f_val)
-                elif op == "Tj" and strs:
-                    show_text(strs[-1], state)
+                    state["tm_scale"] = min(math.hypot(a, b), math.hypot(c, d)); state["pos"] = (e, f_val); state["line"] = (e, f_val)
+                elif op == "Tj" and strs: show_text(strs[-1], state)
                 elif op == "TJ":
                     for s in stack:
                         if isinstance(s, tuple) and s[0] == "array":
-                            show_text("".join(a for a in s[1] if isinstance(a, str)), state)
-                            break
-                elif op == "T*":
-                    state["pos"] = (state["pos"][0], state["pos"][1] - (state["font_size"] or 12.0))
+                            show_text("".join(a for a in s[1] if isinstance(a, str)), state); break
+                elif op == "T*": next_line(state)
+                elif op == "'":
+                    next_line(state)
+                    if strs: show_text(strs[-1], state)
+                elif op == '"':
+                    next_line(state)
+                    if strs: show_text(strs[-1], state)
                 stack.clear()
             i += 1
     return "\n".join(t for t in visible if t.strip()), findings
@@ -272,7 +370,7 @@ def _check_hidden_payload(label: str, value: str, kind: str, findings: list[PdfF
         findings.append(PdfFinding(kind, f"suspicious {label} payload removed: {value[:80]!r}", 1))
 
 
-def sanitize_pdf_bytes(data: bytes) -> PdfSanitizeResult:
+def sanitize_pdf_bytes(data: bytes, *, allowed_context: str = "", forbidden_markers: Sequence[str] = (), rewrite_dashes: bool = False) -> PdfSanitizeResult:
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError("sanitize_pdf_bytes requires bytes")
     data = bytes(data)
@@ -297,25 +395,41 @@ def sanitize_pdf_bytes(data: bytes) -> PdfSanitizeResult:
 
     # Vector 4: annotations
     if _ANNOT_RE.search(data):
-        for cm in _CONTENTS_RE.finditer(data):
-            _check_hidden_payload("annotation", _decode_pdf_string(cm.group(1).decode("latin-1")), "annotation", findings)
-
+        text_latin = data.decode("latin-1")
+        for mm in _CONTENTS_RE.finditer(text_latin):
+            j = mm.end()
+            while j < len(text_latin) and text_latin[j].isspace(): j += 1
+            if j < len(text_latin) and text_latin[j] == "(":
+                raw, _e = _scan_literal_string(text_latin, j)
+                _check_hidden_payload("annotation", _decode_pdf_string(raw), "annotation", findings)
+            elif text_latin.startswith("<", j) and not text_latin.startswith("<<", j):
+                e = text_latin.find(">", j)
+                if e != -1:
+                    _check_hidden_payload("annotation", _decode_pdf_string(text_latin[j:e+1]), "annotation", findings)
     # Vector 5: /Info and XMP metadata
-    for im in _INFO_STR_RE.finditer(data):
-        _check_hidden_payload(f"/Info {im.group(1).decode('latin-1')}", _decode_pdf_string(im.group(2).decode("latin-1")), "metadata", findings)
+    text_latin = data.decode("latin-1")
+    for im in _INFO_STR_RE.finditer(text_latin):
+        j = im.end()
+        while j < len(text_latin) and text_latin[j].isspace(): j += 1
+        val = None
+        if j < len(text_latin) and text_latin[j] == "(":
+            raw, _e = _scan_literal_string(text_latin, j); val = _decode_pdf_string(raw)
+        elif text_latin.startswith("<", j) and not text_latin.startswith("<<", j):
+            e = text_latin.find(">", j)
+            if e != -1: val = _decode_pdf_string(text_latin[j:e+1])
+        if val is not None:
+            _check_hidden_payload(f"/Info {im.group(1)}", val, "metadata", findings)
     for xm in _XMP_RE.finditer(data):
-        try:
-            payload = xm.group(0).decode("utf-8", errors="replace")
-        except Exception:
-            continue
-        text_parts = re.findall(r"<[^>]+>([^<]+)</[^>]+>", payload)
-        for part in text_parts:
+        payload = xm.group(0).decode("utf-8", errors="replace")
+        for part in re.findall(r"<[^>]+>([^<]+)</[^>]+>", payload):
+            _check_hidden_payload("XMP metadata", part, "metadata", findings)
+        for part in re.findall(r'[A-Za-z0-9_:-]+="([^"]+)"', payload):
             _check_hidden_payload("XMP metadata", part, "metadata", findings)
 
     # Vector 6 (+ visible text): pass through existing text sanitizer
     clean = extracted
     if extracted:
-        res = guard_draft(extracted)
+        res = guard_draft(extracted, allowed_context=allowed_context, forbidden_markers=forbidden_markers, rewrite_dashes=rewrite_dashes)
         clean = res.text.strip()
         for f in res.findings:
             findings.append(PdfFinding(f"injection:{f.kind}" if f.kind in ("invisible", "link", "uri", "canary", "header") else f.kind, f.detail, f.count))
@@ -326,10 +440,18 @@ def sanitize_pdf_bytes(data: bytes) -> PdfSanitizeResult:
     return PdfSanitizeResult(clean, tuple(findings), notes)
 
 
-def sanitize_pdf_file(path: str | Path) -> PdfSanitizeResult:
-    with open(Path(path), "rb") as fh:
-        data = fh.read(MAX_INPUT_BYTES + 1)
-    return sanitize_pdf_bytes(data)
+def sanitize_pdf_file(path: str | Path, *, allowed_context: str = "", forbidden_markers: Sequence[str] = (), rewrite_dashes: bool = False) -> PdfSanitizeResult:
+    fd = os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(MAX_INPUT_BYTES + 1)
+    finally:
+        if fd != -1:
+            os.close(fd)
+    return sanitize_pdf_bytes(data, allowed_context=allowed_context, forbidden_markers=forbidden_markers, rewrite_dashes=rewrite_dashes)
 
 
 # ---------------------------------------------------------------------------

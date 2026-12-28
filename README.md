@@ -153,6 +153,10 @@ pytest -v
 
 Zero-dependency, pure-stdlib (`re`/`zlib`) PDF sanitizer for hidden-text and prompt-injection vectors in lease/contract PDFs: white/near-white and `3 Tr` invisible text, microscopic and `Tm`-scaled fonts, off-page text, hidden annotations, `/Info`/XMP metadata injections, and invisible-Unicode/homoglyph/exfiltration URIs in extracted text (passed through `guard_draft`). Input reads and stream decompression are strictly bounded against oversized files and zip-bomb PDFs.
 
+Supported graphics-state operators include `q`/`Q` (full graphics-state stack), `cm`, `Tm`, `Tz`, `TL`/`TD`/`T*`, `'` and `"` text-showing operators, `cs`/`CS` and `sc`/`scn`/`SC`/`SCN` color operators, plus `rg`/`g`/`RG`/`G`/`k`/`K`, `Tf`, `Tr`, `BT`/`ET`, `Td`, `Tj` and `TJ`. `sanitize_pdf_bytes` / `sanitize_pdf_file` and the `--pdf` CLI accept `allowed_context` / `--context` / `--context-file`, `forbidden_markers` / `--marker`, and `rewrite_dashes` / `--rewrite-dashes` (the same options as text mode; `--pdf --subject` is an error). The linear-time guarantee applies to the text sanitizer in `core.py`; the PDF parser is bounded by input/decompressed size limits but is not claimed to be linear-time.
+
+Explicit non-goals: `/ObjStm` compressed object streams, embedded files, JavaScript/AcroForm, and non-`FlateDecode` filters are not decoded or inspected.
+
 ```python
 from draftfence import sanitize_pdf_bytes, sanitize_pdf_file
 

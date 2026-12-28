@@ -10,6 +10,12 @@ Email **write@loren.studio** with the subject line `draftfence security`. Please
 
 Please do not open a public issue for an unpatched bypass. I aim to acknowledge reports within 5 business days and to ship a fix, with a new Bug Museum entry and a live mutant, before any public disclosure. Reporters are credited in the release notes unless they ask otherwise.
 
+## PDF Guard
+
+In scope (PDF reports): hidden or white/invisible text (`rg`/`g`/`k`, `cs`/`scn`, `3 Tr`), microscopic text (`Tf`, `Tm`, `cm`, `Tz`), off-page text (`Td`/`Tm`/`TL`/`TD`/`T*`/`'`/`"`), graphics-state leakage (`q`/`Q`), hidden `/Annot` `/Contents`, `/Info` metadata (`Title`, `Author`, `Subject`, `Keywords`, `Producer`, `Creator`, including UTF-16 hex strings), and XMP element/attribute injections that survive `sanitize_pdf_bytes` / `sanitize_pdf_file` / `--pdf`. Include the PDF (or a minimal reproducer via `_build_pdf`-style content), the `draftfence` version, and the expected vs actual findings/text.
+
+Out of scope (PDF non-goals): `/ObjStm` compressed object streams, embedded files, JavaScript/AcroForm, and non-`FlateDecode` filters, which are not decoded.
+
 ## Supported versions
 
 Only the latest release on `main` receives security fixes.

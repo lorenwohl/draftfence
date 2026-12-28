@@ -1,7 +1,7 @@
 """draftfence: deterministic sanitizer for AI-generated email drafts."""
 from __future__ import annotations
 
-from .pdf import PdfSanitizeResult, sanitize_pdf_bytes, sanitize_pdf_file
+from .pdf import PdfFinding, PdfSanitizeResult, sanitize_pdf_bytes, sanitize_pdf_file
 from .core import (
     MAX_PASSES,
     SIG_MAX_LINES,
@@ -26,6 +26,7 @@ from .core import (
 )
 
 __all__ = [
+    "PdfFinding",
     "PdfSanitizeResult",
     "Finding",
     "MAX_PASSES",
@@ -50,4 +51,4 @@ __all__ = [
     "strip_trailing_signoff",
     "trim_after_signoff",
 ]
-__version__ = "0.2.0"
+__version__ = "0.2.1"

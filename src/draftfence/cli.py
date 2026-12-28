@@ -126,8 +126,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"    findings: {[f.kind for f in res.findings]}")
         return 0
     if args.pdf is not None:
+        if args.subject:
+            sys.stderr.write("draftfence: error: --subject cannot be combined with --pdf\n")
+            return 2
+        context = args.context
+        if args.context_file is not None:
+            try:
+                file_text = args.context_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+                sys.stderr.write(f"draftfence: error: cannot read --context-file {str(args.context_file)!r}: {reason}\n")
+                return 2
+            context = context + "\n" + file_text
         try:
-            res = sanitize_pdf_file(args.pdf)
+            res = sanitize_pdf_file(args.pdf, allowed_context=context, forbidden_markers=args.marker, rewrite_dashes=args.rewrite_dashes)
         except OSError as exc:
             reason = exc.strerror if exc.strerror else str(exc)
             sys.stderr.write(f"draftfence: error: cannot read --pdf {str(args.pdf)!r}: {reason}\n")
