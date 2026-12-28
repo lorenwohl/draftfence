@@ -183,6 +183,8 @@ draftfence --demo-pdf                 # 6-mutant PDF Bug Museum
 
 ## Security
 
+Run `python3 scripts/verify_claims.py` to re-derive every number in this README (zero dependencies, 36 text mutants, 6 PDF mutants, CLI demos, and full test suite).
+
 See [SECURITY.md](SECURITY.md) to report a bypass.
 
 ## Provenance

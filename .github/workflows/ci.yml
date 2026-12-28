@@ -24,3 +24,4 @@ jobs:
       - run: pytest -v
       - run: draftfence --demo
       - run: draftfence --demo-pdf
+      - run: python3 scripts/verify_claims.py
